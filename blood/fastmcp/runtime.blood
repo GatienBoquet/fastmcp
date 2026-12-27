@@ -1,0 +1,275 @@
+/// Functions the derived code calls. Not for direct use.
+namespace fastmcp.internal
+
+pub fn catalog() -> fastmcp.Catalog { fastmcp.Catalog {} }
+
+pub fn add_tool(mut c: fastmcp.Catalog, name: str, title: str, doc: str, annotations: str) {
+    c.tools.push(fastmcp.ToolInfo {
+        name: name.clone(),
+        title: title.clone(),
+        doc: doc.clone(),
+        annotations: annotations.clone(),
+        properties: std.bytes.Bytes.new(),
+        required: std.bytes.Bytes.new(),
+        output: "",
+        wrap: false,
+    })
+}
+
+/// Declares the next parameter of the last tool. `fallback` is JSON, or empty when there is none.
+pub fn tool_param<T: std.JsonSchema>(
+    mut c: fastmcp.Catalog,
+    name: str,
+    required: bool,
+    doc: str,
+    fallback: str,
+    range: str,
+) {
+    let schema = std.json.encode(T.json_schema())
+    let n = c.tools.len()
+    if n == 0 { return }
+    let last = n - 1
+    if !c.tools[last].properties.is_empty() { c.tools[last].properties.push_byte(',') }
+    std.json.push_str(mut c.tools[last].properties, name)
+    c.tools[last].properties.push_byte(':')
+    let extra = std.bytes.Bytes.new()
+    if !doc.is_empty() {
+        extra.push_str(",\"description\":")
+        std.json.push_str(mut extra, doc)
+    }
+    if !fallback.is_empty() {
+        extra.push_str(",\"default\":")
+        extra.push_str(fallback)
+    }
+    extra.push_str(range)
+    let raw: [u8] = schema
+    let close = raw.len() - 1
+    c.tools[last].properties.push_bytes(raw[0..close])
+    let more = extra.view_of()
+    if more.len() > 0 {
+        // An empty schema `{}` has no member to put a comma after.
+        let from: u64 = if close == 1 { 1 } else { 0 }
+        c.tools[last].properties.push_bytes(more[from..more.len()])
+    }
+    c.tools[last].properties.push_byte('}')
+    if required {
+        if !c.tools[last].required.is_empty() { c.tools[last].required.push_byte(',') }
+        std.json.push_str(mut c.tools[last].required, name)
+    }
+}
+
+/// Declares what the last tool returns. A value that isn't an object goes under `result`.
+pub fn tool_returns<T: std.JsonSchema>(mut c: fastmcp.Catalog) {
+    let schema = std.json.encode(T.json_schema())
+    let is_object = schema.starts_with("{\"type\":\"object\"")
+    let n = c.tools.len()
+    if n == 0 { return }
+    c.tools[n - 1].wrap = !is_object
+    c.tools[n - 1].output = if is_object {
+        schema
+    } else {
+        "{\"type\":\"object\",\"properties\":{\"result\":$schema},\"required\":[\"result\"],\"x-fastmcp-wrap-result\":true}"
+    }
+}
+
+pub fn add_resource(mut c: fastmcp.Catalog, uri: str, name: str, title: str, doc: str, mime_type: str) {
+    c.resources.push(fastmcp.ResourceInfo {
+        uri: uri.clone(), name: name.clone(), title: title.clone(), doc: doc.clone(), mime_type: mime_type.clone(),
+    })
+}
+
+pub fn add_template(mut c: fastmcp.Catalog, uri: str, name: str, title: str, doc: str, mime_type: str) {
+    c.templates.push(fastmcp.ResourceInfo {
+        uri: uri.clone(), name: name.clone(), title: title.clone(), doc: doc.clone(), mime_type: mime_type.clone(),
+    })
+}
+
+pub fn add_prompt(mut c: fastmcp.Catalog, name: str, title: str, doc: str) {
+    c.prompts.push(fastmcp.PromptInfo { name: name.clone(), title: title.clone(), doc: doc.clone(), arguments: [] })
+}
+
+/// Declares the next argument of the last prompt. `choices` are separated by commas.
+pub fn prompt_param(mut c: fastmcp.Catalog, name: str, required: bool, doc: str, choices: str) {
+    let n = c.prompts.len()
+    if n == 0 { return }
+    let list: Vec<str> = if choices.is_empty() { [] } else { choices.split(",") }
+    c.prompts[n - 1].arguments.push(fastmcp.PromptArgument {
+        name: name.clone(), required, doc: doc.clone(), choices: list,
+    })
+}
+
+priv fn bad(move message: str) -> fastmcp.InvalidArguments { fastmcp.InvalidArguments { message } }
+
+/// Reads argument `key`. `lax` also accepts a scalar sent as a string (`"3"` for `3`).
+/// `required` is checked here because some types, such as `str`, decode an absent key as empty.
+pub fn arg<T: std.Json>(
+    args: std.json.DocNode,
+    key: str,
+    fallback: str,
+    required: bool,
+    lax: bool,
+    mut seen: u64,
+) -> T fails { fastmcp.InvalidArguments } {
+    let .Some(node) = args.get(key) else {
+        if !fallback.is_empty() {
+            return std.json.decode_bytes<T>(fallback) catch {
+                std.json.Bad => fail bad("Invalid default for argument '$key'"),
+            }
+        }
+        if required { fail bad("Missing required argument: '$key'") }
+        return T.absent() catch {
+            std.json.Bad => fail bad("Missing required argument: '$key'"),
+        }
+    }
+    seen += 1
+    std.json.decode_bytes<T>(node.raw_bytes()) catch {
+        err => {
+            if lax && node.as_str_bytes() is .Some(text) {
+                if (try std.json.decode_bytes<T>(text)) is .Ok(value) { return value }
+            }
+            // `3.0` for an integer, which models send too.
+            if lax && node.as_f64() is .Some(v) && v == v.trunc() && v.abs() < 9_007_199_254_740_992.0 {
+                if (try std.json.decode_bytes<T>("${v.to_i64()}")) is .Ok(value) { return value }
+            }
+            fail bad("Invalid argument '$key': ${err.format()}")
+        }
+    }
+}
+
+/// Refuses an argument outside `lo..=hi`. A missing argument passes: its default is trusted.
+pub fn check_range(args: std.json.DocNode, key: str, lo: i64, hi: i64) fails { fastmcp.InvalidArguments } {
+    let .Some(node) = args.get(key) else { return }
+    let value: Option<f64> = match node.as_f64() {
+        .Some(v) => .Some(v),
+        .None => match node.as_str() {
+            .Some(text) => (try std.num.parse_f64(text)).ok(),
+            .None => .None,
+        },
+    }
+    if value is .Some(v) && (v < lo.to_f64() || v > hi.to_f64()) {
+        fail bad("Invalid argument '$key': must be between $lo and $hi")
+    }
+}
+
+/// Refuses arguments that no parameter took.
+pub fn finish(args: std.json.DocNode, seen: u64, known: str) fails { fastmcp.InvalidArguments } {
+    if args.len() == seen { return }
+    let names = known.split(",")
+    let it = args.fields()
+    while it.next(args) is .Some(field) {
+        let name = field.key_str()
+        if !names.contains(name) { fail bad("Unexpected argument: '$name'") }
+    }
+}
+
+/// Reads one captured variable of a resource template.
+pub fn uri_arg<T: std.Json>(vars: Vec<str>, slot: u64, name: str) -> T fails { fastmcp.InvalidArguments } {
+    let .Some(text) = vars.get_view(slot) else { fail bad("Missing template variable: '$name'") }
+    if (try std.json.decode_bytes<T>(std.json.encode<str>(text))) is .Ok(value) { return value }
+    std.json.decode_bytes<T>(text) catch {
+        err => fail bad("Invalid template variable '$name': ${err.format()}"),
+    }
+}
+
+priv const NO_CONTENT: str = "\"content\":[]"
+
+/// A tool that returns nothing.
+pub fn put_nothing(mut out: std.bytes.Bytes) { out.push_str(NO_CONTENT) }
+
+/// A tool that returns text.
+pub fn put_text(value: str, mut out: std.bytes.Bytes) {
+    out.push_str("\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, value)
+    out.push_str("}],\"structuredContent\":{\"result\":")
+    std.json.push_str(mut out, value)
+    out.push_byte('}')
+}
+
+/// A tool that returns any other value.
+pub fn put_json<T: std.Json>(value: T, wrap: bool, mut out: std.bytes.Bytes) {
+    let json = std.json.encode<T>(value)
+    out.push_str("\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, json)
+    out.push_str("}],\"structuredContent\":")
+    if wrap { out.push_str("{\"result\":") }
+    out.push_str(json)
+    if wrap { out.push_byte('}') }
+}
+
+priv fn put_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    std.json.push_str(mut out, value)
+}
+
+/// A tool that builds its own content blocks.
+pub fn put_result(value: fastmcp.ToolResult, mut out: std.bytes.Bytes) {
+    out.push_str("\"content\":[")
+    for i in 0..value.content.len() {
+        if i > 0 { out.push_byte(',') }
+        match value.content[i] {
+            .Text(text) => {
+                out.push_str("{\"type\":\"text\"")
+                put_field(mut out, "text", text)
+            }
+            .Image { data, mime_type } => {
+                out.push_str("{\"type\":\"image\"")
+                put_field(mut out, "data", std.enc.base64_str(data, .Standard))
+                put_field(mut out, "mimeType", mime_type)
+            }
+            .Audio { data, mime_type } => {
+                out.push_str("{\"type\":\"audio\"")
+                put_field(mut out, "data", std.enc.base64_str(data, .Standard))
+                put_field(mut out, "mimeType", mime_type)
+            }
+            .Link { uri, name } => {
+                out.push_str("{\"type\":\"resource_link\"")
+                put_field(mut out, "uri", uri)
+                put_field(mut out, "name", name)
+            }
+            .Resource { uri, mime_type, text } => {
+                out.push_str("{\"type\":\"resource\",\"resource\":{\"uri\":")
+                std.json.push_str(mut out, uri)
+                put_field(mut out, "mimeType", mime_type)
+                put_field(mut out, "text", text)
+                out.push_byte('}')
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// A resource that returns text.
+pub fn put_resource_text(value: str, mut out: std.bytes.Bytes) { put_field(mut out, "text", value) }
+
+/// A resource that returns bytes.
+pub fn put_resource_bytes(value: Vec<u8>, mut out: std.bytes.Bytes) {
+    put_field(mut out, "blob", std.enc.base64_str(value, .Standard))
+}
+
+/// A resource that returns any other value, as JSON text.
+pub fn put_resource_json<T: std.Json>(value: T, mut out: std.bytes.Bytes) {
+    put_field(mut out, "text", std.json.encode<T>(value))
+}
+
+/// A prompt that returns several messages.
+pub fn put_messages(messages: Vec<fastmcp.Message>, mut out: std.bytes.Bytes) {
+    out.push_str("\"messages\":[")
+    for i in 0..messages.len() {
+        if i > 0 { out.push_byte(',') }
+        let role = if messages[i].role is .User { "user" } else { "assistant" }
+        out.push_str("{\"role\":\"")
+        out.push_str(role)
+        out.push_str("\",\"content\":{\"type\":\"text\"")
+        put_field(mut out, "text", messages[i].text)
+        out.push_str("}}")
+    }
+    out.push_byte(']')
+}
+
+/// A prompt that returns text: one user message.
+pub fn put_prompt_text(value: str, mut out: std.bytes.Bytes) {
+    put_messages([fastmcp.Message.user(value.clone())], mut out)
+}

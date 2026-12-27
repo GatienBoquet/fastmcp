@@ -1,0 +1,128 @@
+/// How messages reach the server: Streamable HTTP at `/mcp`, and stdio.
+namespace fastmcp
+
+priv const HTTP_PATH: str = "/mcp"
+priv const READ_CHUNK: u64 = 65_536
+
+/// Whether a page at `origin` may call the server: pages on this machine, and those allowed.
+pub fn origin_allowed(origin: str, allowed: Vec<str>) -> bool {
+    if allowed.contains(origin) { return true }
+    let host = origin.clone()
+    for scheme in ["http://", "https://"] {
+        if origin.starts_with(scheme) { host = origin[scheme.len()..origin.len()].clone() }
+    }
+    if host.starts_with("[::1]") { return host.len() == 5 || host.starts_with("[::1]:") }
+    let name = host.split(":")[0]
+    name == "localhost" || name == "127.0.0.1"
+}
+
+/// Serves a `Core` as an HTTP application. `run` provides it for you.
+pub layer Http(move config: Config): http.App needs { Handler } {
+    let core: Core = Core.new(config)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, HTTP_PATH, 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.header("origin") is .Some(origin) && !origin_allowed(origin, core.config.allowed_origins) {
+            return http.Response.text(403, "Forbidden Origin")
+        }
+        let is_json = req.header("content-type") is .Some(kind) && kind.starts_with("application/json")
+        if !is_json { return http.Response.text(400, "Invalid Content-Type header") }
+        let headers = Headers {
+            version: req.header("mcp-protocol-version"),
+            method: req.header("mcp-method"),
+            name: req.header("mcp-name"),
+        }
+        let Reply { status, body } = core.handle(req.body_bytes(), .Some(headers))
+        if body.is_empty() { return http.Response.empty(status) }
+        http.Response.bytes(status, std.bytes.Bytes.into_vec(move body)).with_content_type("application/json")
+    }
+}
+
+// How often the HTTP server looks for a stop signal, and how long open requests get to finish.
+priv const SIGNAL_POLL_MS: u64 = 100
+priv const DRAIN_MS: u64 = 2_000
+
+/// Serves over HTTP at `http://127.0.0.1:port/mcp`. SIGINT or SIGTERM stops it cleanly.
+pub fn serve_http(move config: Config, port: u16, addr: u32 = http.LOOPBACK) needs {
+    Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+} fails { std.sys.IoError, http.RouteConflict } {
+    let limit = config.max_message_bytes
+    provide { Http(move config) } {
+        let options = http.ServeOptions {
+            addr,
+            config: http.Config { max_body: limit },
+            tick_ms: .Some(SIGNAL_POLL_MS),
+            drain_ms: DRAIN_MS,
+        }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        http.serve_with(port, options, { _ =>
+            let caught = std.sys.Signals.try_recv(signals) ?? .None
+            if caught is .Some(_) { .Stop } else { .Continue }
+        })?
+    }
+}
+
+priv fn write_reply(reply: Reply, mut line: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if reply.body.is_empty() { return }
+    line.clear()
+    line.push_bytes(reply.body.view_of())
+    line.push_byte('\n')
+    std.sys.Stdio.write_out(line.view_of())?
+}
+
+/// Serves over stdin and stdout, one JSON message per line, until stdin closes.
+pub fn serve_stdio(move config: Config) needs { Handler, std.sys.Stdio } fails { std.sys.IoError, mcp.Error } {
+    let framer = mcp.LineFramer.new(config.max_message_bytes)?
+    let core = Core.new(move config)
+    let chunk = std.bytes.Bytes.new()
+    let message = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in_max(mut chunk, READ_CHUNK)? == 0 { break }
+        let at: u64 = 0
+        while at < chunk.len() {
+            match framer.feed(chunk.view_range(at, chunk.len()), mut message) {
+                .Line(consumed) => {
+                    at += consumed
+                    write_reply(core.handle(message.view_of(), .None), mut line)?
+                }
+                .TooLong(consumed) => {
+                    at += consumed
+                    write_reply(error_reply(413, "null", INVALID_REQUEST, "Message too large"), mut line)?
+                }
+                .NeedMore => break,
+            }
+        }
+    }
+    if framer.finish_into(mut message) is .Line {
+        write_reply(core.handle(message.view_of(), .None), mut line)?
+    }
+}
+
+/// Runs the server the way the command line asks: stdio by default, or `http [PORT]`.
+/// Returns the exit status.
+pub fn run(move config: Config) -> u8 needs {
+    Handler, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+} {
+    let args = std.os.args()
+    try {
+        if args.len() > 0 && args[0] == "http" {
+            let port: u16 = if args.len() > 1 { std.num.parse_u16(args[1])? } else { 8000 }
+            std.sys.Stdio.eprintln("${config.name}: http://127.0.0.1:$port$HTTP_PATH")
+            serve_http(move config, port)?
+        } else {
+            serve_stdio(move config)?
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("fastmcp: $path: ${kind.message()}"); 1 }
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("fastmcp: $message"); 1 }
+        _ => { std.sys.Stdio.eprintln("usage: [http [PORT]]"); 2 }
+    }
+}

@@ -1,0 +1,9 @@
+/// FastMCP for Blood: declare a `service`, derive `fastmcp.Server`, and serve it as an MCP
+/// server over stdio or Streamable HTTP.
+Package {
+    name: "fastmcp"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+    ]
+}

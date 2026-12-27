@@ -542,6 +542,8 @@ def main() -> int:
             graded[key].setdefault(case.id, {})[lane] = Outcome(problem, answer)
 
         def auth_job(key: str) -> tuple[str, dict[str, dict[str, Outcome]]]:
+            if not any(case.auth for case in cases_for(key)):
+                return key, {}
             wire = HttpWire(guarded[key].wait(), modern=True)
             return key, run_server_lane(
                 wire, "http", [c for c in cases_for(key) if c.auth]
@@ -564,6 +566,8 @@ def main() -> int:
         if not remote:
 
             def pair_job(client: str) -> None:
+                if "client" in impls[client].excluded:
+                    return
                 for server in chosen:
                     shared = [c for c in pair_cases if c.id in graded[server]]
                     truth = {c.id: graded[server][c.id]["http"] for c in shared}

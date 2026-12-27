@@ -52,3 +52,26 @@ path = "zig/"
 available = false
 note = "Not in this repository yet."
 agent = ["zig/zig-out/bin/conformance-agent"]
+
+[implementations.blood]
+name = "Blood"
+package = "unreleased"
+path = "blood/"
+available = true
+note = "The server only. Build the agent with blood/build.sh."
+agent = ["blood/bin/conformance-agent"]
+
+[implementations.blood.excluded]
+context = "No request context yet, so no progress or log messages."
+input-requests = "Tools can't ask the client a question yet."
+tool-timeouts = "No per-tool timeout yet."
+visibility = "Components can't be disabled at runtime yet."
+mount = "Servers can't be mounted yet."
+apps = "Not implemented yet."
+skills = "Not implemented yet."
+tasks = "Not implemented yet."
+events = "Not implemented yet."
+token-verification = "No authentication yet."
+client = "There is no Blood client yet, only the server."
+client-tasks-events = "There is no Blood client yet, only the server."
+client-group = "There is no Blood client yet, only the server."

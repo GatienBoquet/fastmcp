@@ -1,0 +1,5 @@
+Package {
+    name: "demo"
+    entry: "demo.main"
+    deps: [Dep { name: "fastmcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

@@ -1,0 +1,107 @@
+/// The protocol core against a small server, without sockets.
+namespace fastmcp.server_tests
+
+@derive(fastmcp.Server)
+priv service Sample {
+    /// Add two numbers
+    @fastmcp.tool
+    @fastmcp.defaults(b: "10")
+    @fastmcp.range(a: "0..=100")
+    fn add(a: i64, b: i64) -> i64
+
+    @fastmcp.tool
+    fn shout(text: str) -> str fails { fastmcp.ToolError }
+
+    @fastmcp.resource(uri: "docs://{section}/{path*}")
+    fn page(section: str, path: str) -> str
+
+    @fastmcp.prompt
+    fn hello(name: str) -> str
+}
+
+priv layer Sample.Live: Sample {
+    fn add(a: i64, b: i64) -> i64 { a + b }
+    fn shout(text: str) -> str fails { fastmcp.ToolError } {
+        if text.is_empty() { fail fastmcp.ToolError { message: "nothing to shout" } }
+        "$text!"
+    }
+    fn page(section: str, path: str) -> str { "$section:$path" }
+    fn hello(name: str) -> str { "Hi $name" }
+}
+
+priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+priv fn ask(message: str) -> str {
+    provide { Sample.Live, Sample.Mcp } {
+        let core = fastmcp.Core.new(fastmcp.Config { name: "sample" })
+        core.handle(message, .None).body.into_str_lossy()
+    }
+}
+
+priv fn call(name: str, args: str) -> str {
+    ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")
+}
+
+test "a tool gets typed arguments and defaults" {
+    assert call("add", "{\"a\":1,\"b\":2}").contains("\"structuredContent\":{\"result\":3}")
+    assert call("add", "{\"a\":1}").contains("\"structuredContent\":{\"result\":11}")
+    assert call("add", "{\"a\":1.0}").contains("\"structuredContent\":{\"result\":11}")
+    assert call("add", "{\"a\":1.5}").contains("\"isError\":true")
+    assert call("add", "{\"a\":\"1\"}").contains("\"structuredContent\":{\"result\":11}")
+}
+
+test "bad arguments are a result the model can read" {
+    assert call("add", "{}").contains("Missing required argument: 'a'")
+    assert call("add", "{\"a\":101}").contains("must be between 0 and 100")
+    assert call("add", "{\"a\":\"101\"}").contains("must be between 0 and 100")
+    assert call("add", "{\"a\":1,\"c\":2}").contains("Unexpected argument: 'c'")
+    assert call("shout", "{}").contains("Missing required argument: 'text'")
+    assert call("shout", "{\"text\":3}").contains("\"isError\":true")
+}
+
+test "a tool's own failure is a result" {
+    let answer = call("shout", "{\"text\":\"\"}")
+    assert answer.contains("nothing to shout")
+    assert answer.contains("\"isError\":true")
+}
+
+test "text is escaped in replies" {
+    let answer = call("shout", "{\"text\":\"a\\\"b\\n\\u00e9\"}")
+    let doc = std.json.Doc.parse(answer)?
+    let .Some(result) = doc.root().get("result") else { fail std.NotFound {} }
+    let .Some(value) = result.get("structuredContent") else { fail std.NotFound {} }
+    let .Some(text) = value.get("result") else { fail std.NotFound {} }
+    assert text.as_str() == .Some("a\"b\né!")
+}
+
+test "templates match one segment, or many with a star" {
+    assert fastmcp.match_template("a://{x}/end", "a://1/end") == .Some(["1"])
+    assert fastmcp.match_template("a://{x}/end", "a://1/2/end") is .None
+    assert fastmcp.match_template("a://{x*}", "a://1/2") == .Some(["1/2"])
+    assert fastmcp.match_template("a://{x}", "a://") is .None
+    assert fastmcp.match_template("a://{x}", "a://b%20c") == .Some(["b c"])
+    assert fastmcp.match_template("a://{x}", "a://b%2") is .None
+}
+
+test "messages that aren't requests" {
+    assert ask("{oops").contains("-32700")
+    assert ask("[]").contains("-32600")
+    assert ask("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}").contains("-32600")
+    assert ask("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+    assert ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\"}").contains("-32601")
+}
+
+test "a 2026-07-28 result says that it is complete" {
+    let answer = ask("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/list\",\"params\":{$META}}")
+    assert answer.starts_with("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{\"tools\":[")
+    assert answer.contains("\"ttlMs\":0,\"cacheScope\":\"private\",\"resultType\":\"complete\"")
+}
+
+test "only local pages may call an HTTP server" {
+    assert fastmcp.origin_allowed("http://localhost:3000", [])
+    assert fastmcp.origin_allowed("http://[::1]:3000", [])
+    assert !fastmcp.origin_allowed("https://evil.example", [])
+    assert !fastmcp.origin_allowed("http://localhost.evil.example", [])
+    assert !fastmcp.origin_allowed("null", [])
+    assert fastmcp.origin_allowed("https://app.example", ["https://app.example"])
+}

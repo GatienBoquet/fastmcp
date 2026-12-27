@@ -1,0 +1,193 @@
+/// The Blood side of the cross-language conformance suite. `serve` runs the fixture server; the
+/// contract is in conformance/docs/agent.md, and the Python agent is the one this copies.
+namespace conformance
+
+priv const PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8BQDwAEgAF/pooBPQAAAABJRU5ErkJggg=="
+
+priv fn pixel_bytes() -> Vec<u8> { std.enc.base64_decode_vec(PIXEL, .Standard) ?? [] }
+
+@derive(std.Json, std.JsonSchema)
+pub struct Report { pub city: str, pub celsius: f64, pub conditions: Vec<str> }
+
+@derive(std.Json, std.JsonSchema)
+pub struct Typed { pub count: i64, pub flag: bool, pub tags: Vec<str>, pub ratio: f64, pub note: Option<str> }
+
+@derive(std.Json, std.JsonSchema)
+pub struct Filter { pub field: str, pub value: str }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum State { Open, Closed, All }
+
+@derive(std.Json, std.JsonSchema)
+pub struct Search { pub query: str, pub state: State, pub labels: Vec<str>, pub filters: Vec<Filter>, pub limit: i64 }
+
+@derive(std.Json, std.JsonSchema)
+pub struct Profile { pub id: str, pub name: str }
+
+@derive(fastmcp.Server)
+pub service Fixture {
+    /// Return the text unchanged.
+    @fastmcp.tool
+    fn echo(text: str) -> str
+
+    /// Add two numbers.
+    @fastmcp.tool
+    fn add(a: f64, b: f64) -> f64
+
+    /// Fail with a message meant for the caller.
+    @fastmcp.tool(name: "fail")
+    fn fails_always() -> str fails { fastmcp.ToolError }
+
+    /// Fail with an error nobody planned for.
+    @fastmcp.tool
+    fn crash() -> str fails { fastmcp.ToolError }
+
+    /// Return the arguments as the tool received them.
+    @fastmcp.tool
+    @fastmcp.defaults(ratio: "0.5")
+    fn typed(count: i64, flag: bool, tags: Vec<str>, ratio: f64, note: Option<str>) -> Typed
+
+    /// Take the kinds of arguments that published servers take.
+    @fastmcp.tool
+    @fastmcp.describe(query: "Text to look for.")
+    @fastmcp.defaults(state: "\"open\"", labels: "[]", filters: "[]", limit: "20")
+    @fastmcp.range(limit: "1..=100")
+    fn search(query: str, state: State, labels: Vec<str>, filters: Vec<Filter>, limit: i64) -> Search
+
+    /// Return text, a link to a resource, and a resource.
+    @fastmcp.tool
+    fn links() -> fastmcp.ToolResult
+
+    /// Return an object with a declared output schema.
+    @fastmcp.tool(title: "City report", read_only: true)
+    fn report(city: str) -> Report
+
+    /// Return a list.
+    @fastmcp.tool
+    fn numbers() -> Vec<i64>
+
+    /// Return nothing.
+    @fastmcp.tool
+    fn nothing()
+
+    /// Return an image.
+    @fastmcp.tool
+    fn picture() -> fastmcp.ToolResult
+
+    // Ordinary tools where the feature they show in Python doesn't exist here.
+
+    /// Report progress once per step.
+    @fastmcp.tool
+    fn progress(steps: i64) -> str
+
+    /// Send one info and one warning message.
+    @fastmcp.tool
+    fn logs() -> str
+
+    /// Ask the client for a name, then greet it.
+    @fastmcp.tool
+    fn ask() -> str
+
+    /// Run past its own timeout.
+    @fastmcp.tool
+    fn slow() -> str
+
+    /// Show a chart to a host that renders apps.
+    @fastmcp.tool
+    fn chart() -> str
+
+    /// Run as a background task for a client that supports them.
+    @fastmcp.tool
+    fn build(target: str) -> str
+
+    /// Answer from the mounted server.
+    @fastmcp.tool
+    fn kit_ping() -> str
+
+    @fastmcp.resource(uri: "fixture://greeting")
+    fn greeting() -> str
+
+    @fastmcp.resource(uri: "fixture://pixel", mime_type: "image/png")
+    fn pixel() -> Vec<u8>
+
+    @fastmcp.resource(uri: "fixture://users/{user_id}/profile", mime_type: "application/json")
+    fn profile(user_id: str) -> Profile
+
+    @fastmcp.resource(uri: "fixture://files/{path*}")
+    fn files(path: str) -> str
+
+    /// Greet someone.
+    @fastmcp.prompt
+    fn greet(name: str) -> str
+
+    /// Ask for a code review.
+    @fastmcp.prompt
+    @fastmcp.defaults(language: "\"python\"")
+    @fastmcp.choices(language: "python,pytorch,typescript")
+    fn review(code: str, language: str) -> Vec<fastmcp.Message>
+
+    /// Prompt from the mounted server.
+    @fastmcp.prompt
+    fn kit_hello() -> str
+}
+
+pub layer Fixture.Live: Fixture {
+    fn echo(text: str) -> str { text.clone() }
+    fn add(a: f64, b: f64) -> f64 { a + b }
+    fn fails_always() -> str fails { fastmcp.ToolError } { fail fastmcp.ToolError { message: "boom" } }
+    fn crash() -> str fails { fastmcp.ToolError } { fail fastmcp.ToolError { message: "kaboom" } }
+    fn typed(count: i64, flag: bool, tags: Vec<str>, ratio: f64, note: Option<str>) -> Typed {
+        Typed { count, flag, tags: tags.clone(), ratio, note: note.clone() }
+    }
+    fn search(query: str, state: State, labels: Vec<str>, filters: Vec<Filter>, limit: i64) -> Search {
+        Search { query: query.clone(), state: state.clone(), labels: labels.clone(), filters: filters.clone(), limit }
+    }
+    fn links() -> fastmcp.ToolResult {
+        fastmcp.ToolResult { content: [
+            .Text("two files"),
+            .Link { uri: "fixture://greeting", name: "greeting" },
+            .Resource { uri: "fixture://files/a.txt", mime_type: "text/plain", text: "a.txt" },
+        ] }
+    }
+    fn report(city: str) -> Report { Report { city: city.clone(), celsius: 21.5, conditions: ["clear", "dry"] } }
+    fn numbers() -> Vec<i64> { [1, 2, 3] }
+    fn nothing() {}
+    fn picture() -> fastmcp.ToolResult {
+        fastmcp.ToolResult { content: [.Image { data: pixel_bytes(), mime_type: "image/png" }] }
+    }
+    fn progress(steps: i64) -> str { "done" }
+    fn logs() -> str { "logged" }
+    fn ask() -> str { "No name given." }
+    fn slow() -> str { "too late" }
+    fn chart() -> str { "chart" }
+    fn build(target: str) -> str { "built $target" }
+    fn kit_ping() -> str { "pong" }
+    fn greeting() -> str { "hello" }
+    fn pixel() -> Vec<u8> { pixel_bytes() }
+    fn profile(user_id: str) -> Profile { Profile { id: user_id.clone(), name: "user-$user_id" } }
+    fn files(path: str) -> str { path.clone() }
+    fn greet(name: str) -> str { "Say hello to $name." }
+    fn review(code: str, language: str) -> Vec<fastmcp.Message> {
+        [fastmcp.Message.user("Review this $language: $code"), fastmcp.Message.assistant("On it.")]
+    }
+    fn kit_hello() -> str { "Hello from the kit." }
+}
+
+/// `serve [--port PORT]`: HTTP with a port, stdio without one.
+pub fn main() -> u8 {
+    let config = fastmcp.Config { name: "conformance-fixture", instructions: "Call echo first." }
+    provide { std.sys.Host, Fixture.Live, Fixture.Mcp } {
+        let args = std.os.args()
+        try {
+            if args.len() == 3 && args[1] == "--port" {
+                fastmcp.serve_http(move config, std.num.parse_u16(args[2])?)?
+            } else {
+                fastmcp.serve_stdio(move config)?
+            }
+            0
+        } catch {
+            _ => { std.sys.Stdio.eprintln("conformance: could not serve"); 1 }
+        }
+    }
+}

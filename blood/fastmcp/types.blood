@@ -1,0 +1,120 @@
+/// What tools, resources and prompts return, and how they fail.
+namespace fastmcp
+
+/// A failure meant for the caller. A tool that fails with it answers with `isError: true`.
+@derive(Eq, Show)
+pub struct ToolError {
+    pub message: str
+}
+
+/// The caller's arguments don't fit the declared parameters.
+@derive(Eq, Show)
+pub struct InvalidArguments {
+    pub message: str
+}
+
+/// One block of a tool's result.
+@derive(Eq, Show)
+pub enum Content {
+    Text { text: str }
+    Image { data: Vec<u8>, mime_type: str }
+    Audio { data: Vec<u8>, mime_type: str }
+    Link { uri: str, name: str }
+    Resource { uri: str, mime_type: str, text: str }
+}
+
+/// A tool result built by hand, for images, links or several blocks.
+@derive(Eq, Show)
+pub struct ToolResult {
+    pub content: Vec<Content>
+}
+
+/// Who says a prompt message.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    User
+    Assistant
+}
+
+/// One message of a prompt.
+@derive(Eq, Show)
+pub struct Message {
+    pub role: Role = .User
+    pub text: str
+}
+
+/// A message from the user.
+pub fn Message.user(move text: str) -> Message { Message { role: .User, text } }
+
+/// A message from the assistant.
+pub fn Message.assistant(move text: str) -> Message { Message { role: .Assistant, text } }
+
+/// The server's identity and limits.
+pub struct Config {
+    pub name: str
+    pub version: str = "0.1.0"
+    pub instructions: str = ""
+    /// Web pages allowed to call the HTTP server, besides those on this machine.
+    pub allowed_origins: Vec<str> = []
+    /// Largest accepted message, in bytes.
+    pub max_message_bytes: u64 = 4_194_304
+}
+
+/// What the derive tells the server about one tool.
+pub struct ToolInfo {
+    pub name: str
+    pub title: str
+    pub doc: str
+    pub annotations: str
+    pub properties: std.bytes.Bytes
+    pub required: std.bytes.Bytes
+    /// The output schema, or empty when the tool declares none.
+    pub output: str
+    /// Whether the value goes under `result`, because it isn't a JSON object.
+    pub wrap: bool
+}
+
+/// What the derive tells the server about one resource or resource template.
+pub struct ResourceInfo {
+    pub uri: str
+    pub name: str
+    pub title: str
+    pub doc: str
+    pub mime_type: str
+}
+
+/// One declared prompt argument.
+pub struct PromptArgument {
+    pub name: str
+    pub required: bool
+    pub doc: str
+    /// Values offered by `completion/complete`.
+    pub choices: Vec<str>
+}
+
+/// What the derive tells the server about one prompt.
+pub struct PromptInfo {
+    pub name: str
+    pub title: str
+    pub doc: str
+    pub arguments: Vec<PromptArgument>
+}
+
+/// Everything one server declares. A component's index is its position here.
+pub struct Catalog {
+    pub tools: Vec<ToolInfo> = []
+    pub resources: Vec<ResourceInfo> = []
+    pub templates: Vec<ResourceInfo> = []
+    pub prompts: Vec<PromptInfo> = []
+}
+
+/// The typed bridge between the protocol and a server. `@derive(fastmcp.Server)` writes it.
+///
+/// The ops append JSON members to `out`; the protocol code adds the envelope around them.
+pub service Handler {
+    fn describe() -> Catalog
+    fn call_tool(index: u32, args: std.json.DocNode, wrap: bool, mut out: std.bytes.Bytes) fails { ToolError, InvalidArguments }
+    fn read_resource(index: u32, mut out: std.bytes.Bytes) fails { ToolError, InvalidArguments }
+    fn read_template(index: u32, vars: Vec<str>, mut out: std.bytes.Bytes) fails { ToolError, InvalidArguments }
+    fn get_prompt(index: u32, args: std.json.DocNode, mut out: std.bytes.Bytes) fails { ToolError, InvalidArguments }
+}

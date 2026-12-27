@@ -1,0 +1,512 @@
+/// `@derive(fastmcp.Server)`: turns a `service` into an MCP server.
+///
+/// For `service Demo` it writes `layer Demo.Mcp: fastmcp.Handler needs { Demo }`. Each op marked
+/// `tool`, `resource` or `prompt` becomes that component. Its name, parameters, types and doc
+/// comment become the name, input schema, output schema and description.
+namespace fastmcp
+
+/// Marks an op as a tool: `@fastmcp.tool(title: "Add", read_only: true)`.
+pub trait tool {}
+/// Marks an op as a resource or, with `{variables}`, a template: `@fastmcp.resource(uri: "a://{id}")`.
+pub trait resource {}
+/// Marks an op as a prompt: `@fastmcp.prompt`.
+pub trait prompt {}
+/// Describes parameters: `@fastmcp.describe(query: "Text to look for.")`.
+pub trait describe {}
+/// Gives parameters a default, written as JSON: `@fastmcp.defaults(ratio: "0.5")`.
+pub trait defaults {}
+/// Limits integers, both ends included: `@fastmcp.range(limit: "1..=100")`.
+pub trait range {}
+/// Completes a prompt argument: `@fastmcp.choices(language: "python,typescript")`.
+pub trait choices {}
+
+/// Derives an MCP server from a service. See the package's README.
+@deriver(
+    derive_server,
+    outputs: ["layer {T}.Mcp"],
+    uses: [
+        tool, resource, prompt, describe, defaults, range, choices,
+        Handler, Catalog, ToolError, InvalidArguments, ToolResult, Message, std.Vec, std.Option,
+        fastmcp.internal.catalog, fastmcp.internal.add_tool, fastmcp.internal.tool_param,
+        fastmcp.internal.tool_returns, fastmcp.internal.add_resource, fastmcp.internal.add_template,
+        fastmcp.internal.add_prompt, fastmcp.internal.prompt_param, fastmcp.internal.arg,
+        fastmcp.internal.check_range, fastmcp.internal.finish, fastmcp.internal.uri_arg,
+        fastmcp.internal.put_nothing, fastmcp.internal.put_text, fastmcp.internal.put_json,
+        fastmcp.internal.put_result, fastmcp.internal.put_resource_text,
+        fastmcp.internal.put_resource_bytes, fastmcp.internal.put_resource_json,
+        fastmcp.internal.put_messages, fastmcp.internal.put_prompt_text,
+    ],
+)
+pub trait Server {}
+
+priv fn refuse(op: str, move reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: op.clone(), reason }
+}
+
+priv fn rt(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } {
+    std.meta.declared_use(s, "fastmcp.internal.$name")?
+}
+
+@derive(Copy, Eq)
+priv enum OpKind {
+    Tool
+    Resource
+    Template
+    Prompt
+}
+
+priv struct OpPlan {
+    priv kind: OpKind
+    priv op: std.meta.OpSig
+    priv args: Vec<std.meta.AttrArg>
+}
+
+priv fn attr_of(s: std.meta.Schema, op: std.meta.OpSig, name: str) -> Option<Vec<std.meta.AttrArg>> fails { std.meta.Refused } {
+    let def = std.meta.declared_use(s, "fastmcp.$name")?
+    for a in op.attrs {
+        if a.by.id == def.id { return .Some(a.args.clone()) }
+    }
+    .None
+}
+
+/// Text for parameter `param` from one of the per-parameter attributes, or `""`.
+priv fn param_text(s: std.meta.Schema, op: std.meta.OpSig, name: str, param: str) -> str fails { std.meta.Refused } {
+    let .Some(args) = attr_of(s, op, name)? else { return "" }
+    for a in args {
+        let known = for p in op.sig.params { if p.name == a.key { break true } } else { false }
+        if !known { fail refuse(op.sig.name, "`@fastmcp.$name` names `${a.key}`, which isn't a parameter") }
+    }
+    std.meta.attr_str(args, param, "")?
+}
+
+/// The names in `{braces}`, in order, without a trailing `*`.
+priv fn template_vars(uri: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = uri.split("{")
+    for i in 1..parts.len() {
+        let name = parts[i].split("}")[0].replace("*", "")
+        out.push(name)
+    }
+    out
+}
+
+priv fn plan_ops(s: std.meta.Schema) -> Vec<OpPlan> fails { std.meta.Refused } {
+    let std.meta.DefShape.Service { ops, .. } = std.meta.def_info(s, s.target).shape else {
+        fail refuse("", "`fastmcp.Server` derives on a `service`")
+    }
+    let plans: Vec<OpPlan> = []
+    for op in ops {
+        let found: u64 = 0
+        if attr_of(s, op, "tool")? is .Some(args) {
+            found += 1
+            plans.push(OpPlan { kind: .Tool, op: op.clone(), args })
+        }
+        if attr_of(s, op, "resource")? is .Some(args) {
+            found += 1
+            let uri = std.meta.attr_str(args, "uri", "")?
+            if uri.is_empty() { fail refuse(op.sig.name, "a resource needs `uri:`") }
+            let kind: OpKind = if uri.contains("{") { .Template } else { .Resource }
+            plans.push(OpPlan { kind, op: op.clone(), args })
+        }
+        if attr_of(s, op, "prompt")? is .Some(args) {
+            found += 1
+            plans.push(OpPlan { kind: .Prompt, op: op.clone(), args })
+        }
+        if found != 1 {
+            fail refuse(op.sig.name, "mark each op with one of `@fastmcp.tool`, `@fastmcp.resource` or `@fastmcp.prompt`")
+        }
+        let tool_error = std.meta.declared_use(s, "fastmcp.ToolError")?
+        for e in op.sig.fails {
+            if e.id != tool_error.id { fail refuse(op.sig.name, "an op can only fail with `fastmcp.ToolError`") }
+        }
+    }
+    plans
+}
+
+// ── Small expression helpers ────────────────────────────────────────────────
+
+priv fn text(mut b: std.meta.Builder, value: str) -> std.meta.CallArg {
+    std.meta.read_arg(std.meta.str_lit(mut b, value))
+}
+
+priv fn flag(mut b: std.meta.Builder, value: bool) -> std.meta.CallArg {
+    std.meta.read_arg(std.meta.bool_lit(mut b, value))
+}
+
+priv fn int(mut b: std.meta.Builder, value: i64) -> std.meta.CallArg {
+    std.meta.read_arg(std.meta.push_expr(mut b, .Lit { lit: .I64 { value } }))
+}
+
+priv fn read(mut b: std.meta.Builder, name: str) -> std.meta.CallArg {
+    std.meta.read_arg(std.meta.local(mut b, name))
+}
+
+priv fn edit(mut b: std.meta.Builder, name: str) -> std.meta.CallArg {
+    std.meta.inout_arg(std.meta.local(mut b, name))
+}
+
+priv fn call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    move type_args: Vec<std.meta.Ty>,
+    move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call { callee, type_args, has_member: false, member: "", args })
+}
+
+priv fn propagate(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Propagate { value })
+}
+
+/// `steps`, in order, and then `tail`.
+priv fn chain(mut b: std.meta.Builder, move steps: Vec<std.meta.Step>, tail: std.meta.Expr) -> std.meta.Expr {
+    let acc = tail
+    steps.reverse()
+    for step in move steps {
+        match move step {
+            .Let { name, ty, value } => {
+                acc = std.meta.push_expr(mut b, .Let { ty, value, name, body: acc })
+            }
+            .Do { expr } => {
+                acc = std.meta.push_expr(mut b, .Block { stmts: [expr], has_tail: true, tail: acc })
+            }
+        }
+    }
+    acc
+}
+
+priv fn is_named(s: std.meta.Schema, ty: std.meta.Ty, def: std.meta.Def) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Named { def: d, .. } => d.id == def.id,
+        _ => false,
+    }
+}
+
+priv fn is_vec_of_bytes(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    let .Some(item) = std.meta.instance_item(s, ty, "std.Vec") else { return false }
+    match std.meta.ty_node(s, item) {
+        .Scalar { kind } => kind is .U8,
+        _ => false,
+    }
+}
+
+priv fn is_vec_of(s: std.meta.Schema, ty: std.meta.Ty, def: std.meta.Def) -> bool {
+    let .Some(item) = std.meta.instance_item(s, ty, "std.Vec") else { return false }
+    is_named(s, item, def)
+}
+
+priv fn is_unit(s: std.meta.Schema, ty: std.meta.Ty) -> bool { std.meta.ty_node(s, ty) is .Unit }
+
+/// Numbers and booleans, which a caller may send as a string.
+priv fn is_scalar(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Scalar { .. } | .Bool => true,
+        _ => match std.meta.instance_item(s, ty, "std.Option") {
+            .Some(item) => match std.meta.ty_node(s, item) {
+                .Scalar { .. } | .Bool => true,
+                _ => false,
+            },
+            .None => false,
+        },
+    }
+}
+
+priv fn is_optional(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    std.meta.instance_item(s, ty, "std.Option") is .Some(_)
+}
+
+priv fn parse_range(op: str, raw: str) -> (i64, i64) fails { std.meta.Refused } {
+    let parts = raw.split("..=")
+    if parts.len() != 2 { fail refuse(op, "write a range as `1..=100`, not `$raw`") }
+    try {
+        (std.num.parse_i64(parts[0])?, std.num.parse_i64(parts[1])?)
+    } catch {
+        _ => fail refuse(op, "write a range as `1..=100`, not `$raw`"),
+    }
+}
+
+// ── Op bodies ───────────────────────────────────────────────────────────────
+
+/// Reads every parameter from the JSON object `args`, and returns the arguments for the op.
+priv fn decode_args(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    p: OpPlan,
+    mut steps: Vec<std.meta.Step>,
+) -> Vec<std.meta.CallArg> fails { std.meta.Refused } {
+    let u64_ty = std.meta.u64_ty(mut b)
+    let zero = std.meta.u64_lit(mut b, 0)
+    steps.push(.Let { name: "mcp_seen", ty: u64_ty, value: zero })
+    let out: Vec<std.meta.CallArg> = []
+    let known: str = ""
+    for i in 0..p.op.sig.params.len() {
+        let param = p.op.sig.params[i]
+        let name = param.name
+        if !known.is_empty() { known.push(",") }
+        known.push(name)
+        let limits = param_text(s, p.op, "range", name)?
+        if !limits.is_empty() {
+            let (lo, hi) = parse_range(p.op.sig.name, limits)?
+            let check = call(mut b, rt(s, "check_range")?, [], [
+                read(mut b, "args"), text(mut b, name), int(mut b, lo), int(mut b, hi),
+            ])
+            steps.push(.Do { expr: propagate(mut b, check) })
+        }
+        let fallback = param_text(s, p.op, "defaults", name)?
+        let value = call(mut b, rt(s, "arg")?, [param.ty], [
+            read(mut b, "args"), text(mut b, name), text(mut b, fallback),
+            flag(mut b, fallback.is_empty() && !is_optional(s, param.ty)),
+            flag(mut b, is_scalar(s, param.ty)), edit(mut b, "mcp_seen"),
+        ])
+        let local = std.meta.numbered("mcp_a", i)
+        steps.push(.Let { name: local.clone(), ty: param.ty, value: propagate(mut b, value) })
+        out.push(std.meta.CallArg { convention: param.convention, value: std.meta.local(mut b, local) })
+    }
+    let done = call(mut b, rt(s, "finish")?, [], [read(mut b, "args"), read(mut b, "mcp_seen"), text(mut b, known)])
+    steps.push(.Do { expr: propagate(mut b, done) })
+    out
+}
+
+/// `let mcp_value = Target.op(..args); put(mcp_value, .., mut out)`.
+priv fn call_and_put(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    p: OpPlan,
+    move args: Vec<std.meta.CallArg>,
+    move steps: Vec<std.meta.Step>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let ret = p.op.sig.return_type
+    let raw = std.meta.push_expr(mut b, .Call {
+        callee: s.target, type_args: [], has_member: true, member: p.op.sig.name.clone(), args,
+    })
+    let value = if p.op.sig.fails.len() > 0 { propagate(mut b, raw) } else { raw }
+    if is_unit(s, ret) {
+        if !(p.kind is .Tool) { fail refuse(p.op.sig.name, "a resource or prompt has to return something") }
+        steps.push(.Do { expr: value })
+        let put = call(mut b, rt(s, "put_nothing")?, [], [edit(mut b, "out")])
+        return chain(mut b, move steps, put)
+    }
+    steps.push(.Let { name: "mcp_value", ty: ret, value })
+    let v = read(mut b, "mcp_value")
+    let o = edit(mut b, "out")
+    let put = match p.kind {
+        .Tool => {
+            if std.meta.is_str(s, ret) {
+                call(mut b, rt(s, "put_text")?, [], [v, o])
+            } else if is_named(s, ret, std.meta.declared_use(s, "fastmcp.ToolResult")?) {
+                call(mut b, rt(s, "put_result")?, [], [v, o])
+            } else {
+                call(mut b, rt(s, "put_json")?, [ret], [v, read(mut b, "wrap"), o])
+            }
+        }
+        .Prompt => {
+            if std.meta.is_str(s, ret) {
+                call(mut b, rt(s, "put_prompt_text")?, [], [v, o])
+            } else if is_vec_of(s, ret, std.meta.declared_use(s, "fastmcp.Message")?) {
+                call(mut b, rt(s, "put_messages")?, [], [v, o])
+            } else {
+                fail refuse(p.op.sig.name, "a prompt returns `str` or `Vec<fastmcp.Message>`")
+            }
+        }
+        .Resource | .Template => {
+            if std.meta.is_str(s, ret) {
+                call(mut b, rt(s, "put_resource_text")?, [], [v, o])
+            } else if is_vec_of_bytes(s, ret) {
+                call(mut b, rt(s, "put_resource_bytes")?, [], [v, o])
+            } else {
+                call(mut b, rt(s, "put_resource_json")?, [ret], [v, o])
+            }
+        }
+    }
+    chain(mut b, move steps, put)
+}
+
+priv fn op_body(mut b: std.meta.Builder, s: std.meta.Schema, p: OpPlan) -> std.meta.Expr fails { std.meta.Refused } {
+    let steps: Vec<std.meta.Step> = []
+    let args: Vec<std.meta.CallArg> = match p.kind {
+        .Tool | .Prompt => decode_args(mut b, s, p, mut steps)?,
+        .Resource => {
+            if p.op.sig.params.len() > 0 { fail refuse(p.op.sig.name, "a resource without `{variables}` takes no parameters") }
+            []
+        }
+        .Template => {
+            let vars = template_vars(std.meta.attr_str(p.args, "uri", "")?)
+            if vars.len() != p.op.sig.params.len() {
+                fail refuse(p.op.sig.name, "the URI's variables and the parameters have to match")
+            }
+            let out: Vec<std.meta.CallArg> = []
+            for i in 0..p.op.sig.params.len() {
+                let param = p.op.sig.params[i]
+                let slot = for j in 0..vars.len() { if vars[j] == param.name { break j } } else {
+                    fail refuse(p.op.sig.name, "`${param.name}` isn't a variable of the URI")
+                }
+                let at = std.meta.read_arg(std.meta.u64_lit(mut b, slot))
+                let value = call(mut b, rt(s, "uri_arg")?, [param.ty], [read(mut b, "vars"), at, text(mut b, param.name)])
+                let local = std.meta.numbered("mcp_a", i)
+                steps.push(.Let { name: local.clone(), ty: param.ty, value: propagate(mut b, value) })
+                out.push(std.meta.CallArg { convention: param.convention, value: std.meta.local(mut b, local) })
+            }
+            out
+        }
+    }
+    call_and_put(mut b, s, p, move args, move steps)?
+}
+
+/// `match index { 0 => .., 1 => .., _ => () }` over the ops of one kind.
+priv fn dispatch(mut b: std.meta.Builder, s: std.meta.Schema, plans: Vec<OpPlan>, kind: OpKind) -> std.meta.Expr fails { std.meta.Refused } {
+    let arms: Vec<std.meta.MatchArm> = []
+    let n: u32 = 0
+    for p in plans {
+        if p.kind == kind {
+            let pat = std.meta.push_pat(mut b, .Lit { lit: .U32 { value: n } })
+            let body = op_body(mut b, s, p)?
+            arms.push(std.meta.arm(mut b, pat, body))
+            n += 1
+        }
+    }
+    if n == 0 { return std.meta.unit(mut b) }
+    let any = std.meta.wild_pat(mut b)
+    let nothing = std.meta.unit(mut b)
+    arms.push(std.meta.arm(mut b, any, nothing))
+    let scrutinee = std.meta.local(mut b, "index")
+    std.meta.push_expr(mut b, .Match { scrutinee, arms })
+}
+
+// ── The catalog ─────────────────────────────────────────────────────────────
+
+/// `kit_ping` as `Kit Ping`, the way FastMCP titles a tool without one.
+priv fn title_of(name: str) -> str {
+    let out: str = ""
+    for word in name.split("_") {
+        if word.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        let first: str = word[0..1].clone()
+        let rest: str = word[1..word.len()].clone()
+        out.push(std.text.ascii_upper_str(first))
+        out.push(rest)
+    }
+    out
+}
+
+priv fn annotations_json(args: Vec<std.meta.AttrArg>) -> str fails { std.meta.Refused } {
+    let out: str = ""
+    let hints: [(str, str); 4] = [
+        ("read_only", "readOnlyHint"), ("destructive", "destructiveHint"),
+        ("idempotent", "idempotentHint"), ("open_world", "openWorldHint"),
+    ]
+    for i in 0..hints.len() {
+        if std.meta.has_attr(args, hints[i].0)? {
+            if !out.is_empty() { out.push(",") }
+            let on = std.meta.attr_bool(args, hints[i].0)?
+            out.push("\"${hints[i].1}\":$on")
+        }
+    }
+    out
+}
+
+priv fn describe_body(mut b: std.meta.Builder, s: std.meta.Schema, plans: Vec<OpPlan>) -> std.meta.Expr fails { std.meta.Refused } {
+    let steps: Vec<std.meta.Step> = []
+    let catalog_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "fastmcp.Catalog")?, args: [] })
+    let fresh = call(mut b, rt(s, "catalog")?, [], [])
+    steps.push(.Let { name: "mcp_c", ty: catalog_ty, value: fresh })
+    for p in plans {
+        let sig = p.op.sig
+        let name = std.meta.attr_str(p.args, "name", sig.name)?
+        let doc = p.op.doc.trim()
+        match p.kind {
+            .Tool => {
+                let title = std.meta.attr_str(p.args, "title", title_of(name))?
+                let hints = annotations_json(p.args)?
+                let add = call(mut b, rt(s, "add_tool")?, [], [
+                    edit(mut b, "mcp_c"), text(mut b, name), text(mut b, title), text(mut b, doc), text(mut b, hints),
+                ])
+                steps.push(.Do { expr: add })
+                for param in sig.params {
+                    let fallback = param_text(s, p.op, "defaults", param.name)?
+                    let required = fallback.is_empty() && !is_optional(s, param.ty)
+                    let limits = param_text(s, p.op, "range", param.name)?
+                    let extra: str = if limits.is_empty() { "" } else {
+                        let (lo, hi) = parse_range(sig.name, limits)?
+                        ",\"minimum\":$lo,\"maximum\":$hi"
+                    }
+                    let about = param_text(s, p.op, "describe", param.name)?
+                    let add_param = call(mut b, rt(s, "tool_param")?, [param.ty], [
+                        edit(mut b, "mcp_c"), text(mut b, param.name), flag(mut b, required),
+                        text(mut b, about), text(mut b, fallback), text(mut b, extra),
+                    ])
+                    steps.push(.Do { expr: add_param })
+                }
+                let by_hand = is_named(s, sig.return_type, std.meta.declared_use(s, "fastmcp.ToolResult")?)
+                if !is_unit(s, sig.return_type) && !by_hand {
+                    let returns = call(mut b, rt(s, "tool_returns")?, [sig.return_type], [edit(mut b, "mcp_c")])
+                    steps.push(.Do { expr: returns })
+                }
+            }
+            .Resource | .Template => {
+                let uri = std.meta.attr_str(p.args, "uri", "")?
+                let title = std.meta.attr_str(p.args, "title", "")?
+                let mime = std.meta.attr_str(p.args, "mime_type", "text/plain")?
+                let adder = if p.kind is .Resource { "add_resource" } else { "add_template" }
+                let add = call(mut b, rt(s, adder)?, [], [
+                    edit(mut b, "mcp_c"), text(mut b, uri), text(mut b, name), text(mut b, title),
+                    text(mut b, doc), text(mut b, mime),
+                ])
+                steps.push(.Do { expr: add })
+            }
+            .Prompt => {
+                let title = std.meta.attr_str(p.args, "title", "")?
+                let add = call(mut b, rt(s, "add_prompt")?, [], [
+                    edit(mut b, "mcp_c"), text(mut b, name), text(mut b, title), text(mut b, doc),
+                ])
+                steps.push(.Do { expr: add })
+                for param in sig.params {
+                    let fallback = param_text(s, p.op, "defaults", param.name)?
+                    let required = fallback.is_empty() && !is_optional(s, param.ty)
+                    let about = param_text(s, p.op, "describe", param.name)?
+                    let offered = param_text(s, p.op, "choices", param.name)?
+                    let add_param = call(mut b, rt(s, "prompt_param")?, [], [
+                        edit(mut b, "mcp_c"), text(mut b, param.name), flag(mut b, required),
+                        text(mut b, about), text(mut b, offered),
+                    ])
+                    steps.push(.Do { expr: add_param })
+                }
+            }
+        }
+    }
+    let tail = std.meta.local(mut b, "mcp_c")
+    chain(mut b, move steps, tail)
+}
+
+priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let plans = plan_ops(s)?
+    let b = std.meta.builder(s)
+    let target_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let describe = describe_body(mut b, s, plans)?
+    let tools = dispatch(mut b, s, plans, .Tool)?
+    let resources = dispatch(mut b, s, plans, .Resource)?
+    let templates = dispatch(mut b, s, plans, .Template)?
+    let prompts = dispatch(mut b, s, plans, .Prompt)?
+    let layer_item: std.meta.Item = .Layer {
+        name: "${std.meta.def_info(s, s.target).name}.Mcp",
+        params: [],
+        needs: [target_ty],
+        ops: [
+            std.meta.ImplFn { name: "describe", overflow: .Default, body: describe },
+            std.meta.ImplFn { name: "call_tool", overflow: .Default, body: tools },
+            std.meta.ImplFn { name: "read_resource", overflow: .Default, body: resources },
+            std.meta.ImplFn { name: "read_template", overflow: .Default, body: templates },
+            std.meta.ImplFn { name: "get_prompt", overflow: .Default, body: prompts },
+        ],
+        target: .Some(std.meta.declared_use(s, "fastmcp.Handler")?),
+    }
+    std.meta.items(b, [layer_item])
+}
+
+@budget(max_steps: 12000000)
+pub fn derive_server(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

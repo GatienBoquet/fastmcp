@@ -1,0 +1,544 @@
+/// The MCP protocol: one message in, one reply out. It keeps no state between messages, so it
+/// serves both the stateless 2026-07-28 revision and the older ones that begin with `initialize`.
+namespace fastmcp
+
+priv const MODERN: str = "2026-07-28"
+priv const LEGACY_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+
+priv const PARSE_ERROR: i64 = -32700
+priv const INVALID_REQUEST: i64 = -32600
+priv const METHOD_NOT_FOUND: i64 = -32601
+priv const INVALID_PARAMS: i64 = -32602
+priv const INTERNAL_ERROR: i64 = -32603
+priv const HEADER_MISMATCH: i64 = -32020
+priv const UNSUPPORTED_VERSION: i64 = -32022
+priv const RESOURCE_NOT_FOUND: i64 = -32002
+
+/// A reply and the HTTP status that goes with it. A notification has an empty `body`.
+pub struct Reply {
+    pub status: u16
+    pub body: std.bytes.Bytes
+}
+
+/// The `Mcp-*` headers of an HTTP request, checked against the message.
+@derive(Eq, Show)
+pub struct Headers {
+    pub version: Option<str> = .None
+    pub method: Option<str> = .None
+    pub name: Option<str> = .None
+}
+
+/// A server ready to answer: its configuration, its catalog and the replies that never change.
+pub struct Core {
+    priv config: Config
+    priv catalog: Catalog
+    // Only the server's own names go in, so callers cannot force collisions.
+    priv tool_index: Map<str, u64>
+    priv tools_json: str
+    priv resources_json: str
+    priv templates_json: str
+    priv prompts_json: str
+    /// `{"name":..,"version":..}`.
+    priv info_json: str
+    priv capabilities_json: str
+    /// The end of a 2026-07-28 result: `,"resultType":"complete","_meta":{..}}}`.
+    priv modern_tail: str
+}
+
+priv fn push_member(mut out: std.bytes.Bytes, key: str, value: str) {
+    if value.is_empty() { return }
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    std.json.push_str(mut out, value)
+}
+
+priv fn text_of(move out: std.bytes.Bytes) -> str { out.into_str_lossy() }
+
+priv fn encode_tools(items: Vec<ToolInfo>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        let t = items[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, t.name)
+        push_member(mut out, "title", t.title)
+        push_member(mut out, "description", t.doc)
+        out.push_str(",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{")
+        out.push_bytes(t.properties.view_of())
+        out.push_byte('}')
+        if !t.required.is_empty() {
+            out.push_str(",\"required\":[")
+            out.push_bytes(t.required.view_of())
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+        if !t.output.is_empty() {
+            out.push_str(",\"outputSchema\":")
+            out.push_str(t.output)
+        }
+        if !t.annotations.is_empty() {
+            out.push_str(",\"annotations\":{")
+            out.push_str(t.annotations)
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+    }
+    text_of(move out)
+}
+
+priv fn encode_resources(items: Vec<ResourceInfo>, uri_key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        let r = items[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, r.name)
+        push_member(mut out, uri_key, r.uri)
+        push_member(mut out, "title", r.title)
+        push_member(mut out, "description", r.doc)
+        push_member(mut out, "mimeType", r.mime_type)
+        out.push_byte('}')
+    }
+    text_of(move out)
+}
+
+priv fn encode_prompts(items: Vec<PromptInfo>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        let p = items[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, p.name)
+        push_member(mut out, "title", p.title)
+        push_member(mut out, "description", p.doc)
+        if p.arguments.len() > 0 {
+            out.push_str(",\"arguments\":[")
+            for j in 0..p.arguments.len() {
+                let a = p.arguments[j]
+                if j > 0 { out.push_byte(',') }
+                out.push_str("{\"name\":")
+                std.json.push_str(mut out, a.name)
+                push_member(mut out, "description", a.doc)
+                out.push_str(",\"required\":${a.required}}")
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    text_of(move out)
+}
+
+priv fn has_choices(items: Vec<PromptInfo>) -> bool {
+    for p in items {
+        for a in p.arguments { if a.choices.len() > 0 { return true } }
+    }
+    false
+}
+
+/// Reads the catalog once and prepares every reply that doesn't depend on the request.
+pub fn Core.new(move config: Config) -> Core needs { Handler } {
+    let catalog = Handler.describe()
+    let index = Map.new<str, u64>()
+    for i in 0..catalog.tools.len() { index.insert(catalog.tools[i].name.clone(), i) }
+    let info_json = "{\"name\":${std.json.encode<str>(config.name)},\"version\":${std.json.encode<str>(config.version)}}"
+    let caps: Vec<str> = ["\"tools\":{\"listChanged\":false}"]
+    if catalog.resources.len() + catalog.templates.len() > 0 {
+        caps.push("\"resources\":{\"subscribe\":false,\"listChanged\":false}")
+    }
+    if catalog.prompts.len() > 0 { caps.push("\"prompts\":{\"listChanged\":false}") }
+    if has_choices(catalog.prompts) { caps.push("\"completions\":{}") }
+    Core {
+        tools_json: encode_tools(catalog.tools),
+        resources_json: encode_resources(catalog.resources, "uri"),
+        templates_json: encode_resources(catalog.templates, "uriTemplate"),
+        prompts_json: encode_prompts(catalog.prompts),
+        capabilities_json: "{${std.text.join(caps, ",")}}",
+        modern_tail: ",\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$info_json}}}",
+        info_json,
+        tool_index: index,
+        config,
+        catalog,
+    }
+}
+
+/// One request being answered.
+priv struct Turn {
+    priv id: str
+    priv modern: bool
+}
+
+priv fn open_result(t: Turn) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(t.id)
+    out.push_str(",\"result\":{")
+    out
+}
+
+/// Closes a result that already has at least one member.
+priv fn close_result(c: Core, t: Turn, cacheable: bool, move out: std.bytes.Bytes) -> Reply {
+    if t.modern {
+        if cacheable { out.push_str(",\"ttlMs\":0,\"cacheScope\":\"private\"") }
+        out.push_str(c.modern_tail)
+    } else {
+        out.push_str("}}")
+    }
+    Reply { status: 200, body: out }
+}
+
+priv fn error_reply(status: u16, id: str, code: i64, message: str, data: str = "") -> Reply {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    if !data.is_empty() {
+        out.push_str(",\"data\":")
+        out.push_str(data)
+    }
+    out.push_str("}}")
+    Reply { status, body: out }
+}
+
+priv fn list_reply(c: Core, t: Turn, key: str, items: str) -> Reply {
+    let out = open_result(t)
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":[")
+    out.push_str(items)
+    out.push_byte(']')
+    close_result(c, t, true, move out)
+}
+
+priv fn member_str(params: Option<std.json.DocNode>, key: str) -> Option<str> {
+    let .Some(p) = params else { return .None }
+    let .Some(node) = p.get(key) else { return .None }
+    node.as_str()
+}
+
+/// Answers one JSON-RPC message. `headers` is `.None` over stdio.
+pub fn Core.handle(c: Core, message: [u8], headers: Option<Headers>) -> Reply needs { Handler } {
+    if message.len() > c.config.max_message_bytes {
+        return error_reply(413, "null", INVALID_REQUEST, "Message too large")
+    }
+    let .Ok(doc) = try std.json.Doc.parse_bytes(message) else {
+        return error_reply(400, "null", PARSE_ERROR, "Parse error")
+    }
+    let root = doc.root()
+    if !root.is_object() { return error_reply(400, "null", INVALID_REQUEST, "Invalid request") }
+    let method_node = root.get("method")
+    let id_node = root.get("id")
+    let .Some(id_value) = id_node else {
+        // A notification: nothing to answer, and nothing here acts on one.
+        if method_node is .Some(_) { return Reply { status: 202, body: std.bytes.Bytes.new() } }
+        return error_reply(400, "null", INVALID_REQUEST, "Invalid request")
+    }
+    if !(id_value.is_str() || id_value.is_number()) {
+        return error_reply(400, "null", INVALID_REQUEST, "Invalid request")
+    }
+    let id = std.text.from_utf8_slice(id_value.raw_bytes()) ?? "null"
+    let method: str = match method_node {
+        .Some(m) => m.as_str() ?? "",
+        // The answer to a request this server never sends.
+        .None => return Reply { status: 202, body: std.bytes.Bytes.new() },
+    }
+    let version_ok = root.get("jsonrpc")
+    if method.is_empty() || !(version_ok is .Some(v) && v.as_str() == .Some("2.0")) {
+        return error_reply(400, id, INVALID_REQUEST, "Invalid request")
+    }
+    let params = root.get("params")
+    if params is .Some(p) && !p.is_object() {
+        return error_reply(400, id, INVALID_PARAMS, "params must be an object")
+    }
+    let modern = false
+    if params is .Some(p) && p.get("_meta") is .Some(meta) && meta.get(META_VERSION) is .Some(v) {
+        modern = true
+        let asked = v.as_str() ?? ""
+        if asked != MODERN {
+            let data = "{\"supported\":[\"$MODERN\"],\"requested\":${std.json.encode<str>(asked)}}"
+            return error_reply(400, id, UNSUPPORTED_VERSION, "Unsupported protocol version", data)
+        }
+        let caps_ok = meta.get(META_CAPABILITIES) is .Some(caps) && caps.is_object()
+        if !caps_ok {
+            return error_reply(400, id, INVALID_PARAMS, "params._meta is missing the required envelope key(s): $META_CAPABILITIES")
+        }
+        if headers is .Some(h) && header_problem(h, method, params) is .Some(problem) {
+            return error_reply(400, id, HEADER_MISMATCH, problem)
+        }
+    }
+    let t = Turn { id, modern }
+    c.dispatch(t, method, params)
+}
+
+/// What disagrees between the `Mcp-*` headers and the message, if anything does.
+priv fn header_problem(h: Headers, method: str, params: Option<std.json.DocNode>) -> Option<str> {
+    if h.version != .Some(MODERN) {
+        return .Some("mcp-protocol-version header does not match the request body's version")
+    }
+    if h.method != .Some(method.clone()) {
+        return .Some("mcp-method header does not match the request body's method")
+    }
+    let key = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" => "uri",
+        _ => return .None,
+    }
+    let want = member_str(params, key)
+    if want is .None { return .None }
+    let sent: Option<str> = match h.name {
+        .Some(raw) => decode_name(raw),
+        .None => .None,
+    }
+    if sent != want { return .Some("mcp-name header does not match the request body's $key") }
+    .None
+}
+
+/// `=?base64?..?=` is how a header carries a name that isn't plain ASCII.
+priv fn decode_name(raw: str) -> Option<str> {
+    if !(raw.starts_with("=?base64?") && raw.ends_with("?=") && raw.len() >= 11) { return .Some(raw.clone()) }
+    let inner = raw[9..raw.len() - 2]
+    let .Ok(bytes) = try std.enc.base64_decode_vec(inner, .Standard) else { return .None }
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+priv fn Core.dispatch(c: Core, t: Turn, method: str, params: Option<std.json.DocNode>) -> Reply needs { Handler } {
+    match method {
+        "tools/call" => c.call_tool(t, params),
+        "tools/list" | "resources/list" | "resources/templates/list" | "prompts/list" => {
+            if params is .Some(p) && p.get("cursor") is .Some(cursor) && !cursor.is_null() {
+                return error_reply(200, t.id, INVALID_PARAMS, "Invalid cursor: ${cursor.as_str() ?? ""}")
+            }
+            match method {
+                "tools/list" => list_reply(c, t, "tools", c.tools_json),
+                "resources/list" => list_reply(c, t, "resources", c.resources_json),
+                "prompts/list" => list_reply(c, t, "prompts", c.prompts_json),
+                _ => list_reply(c, t, "resourceTemplates", c.templates_json),
+            }
+        }
+        "resources/read" => c.read(t, params),
+        "prompts/get" => c.prompt(t, params),
+        "completion/complete" if has_choices(c.catalog.prompts) => c.complete(t, params),
+        "server/discover" if t.modern => {
+            let out = open_result(t)
+            out.push_str("\"supportedVersions\":[\"$MODERN\"],\"capabilities\":")
+            out.push_str(c.capabilities_json)
+            push_member(mut out, "instructions", c.config.instructions)
+            close_result(c, t, true, move out)
+        }
+        "initialize" if !t.modern => c.initialize(t, params),
+        "ping" if !t.modern => {
+            let out = open_result(t)
+            close_result(c, t, false, move out)
+        }
+        _ => {
+            let status: u16 = if t.modern { 404 } else { 200 }
+            error_reply(status, t.id, METHOD_NOT_FOUND, "Method not found", std.json.encode<str>(method))
+        }
+    }
+}
+
+priv fn Core.initialize(c: Core, t: Turn, params: Option<std.json.DocNode>) -> Reply {
+    let asked = member_str(params, "protocolVersion") ?? ""
+    let version: str = LEGACY_VERSIONS[0].clone()
+    for i in 0..LEGACY_VERSIONS.len() {
+        if LEGACY_VERSIONS[i] == asked { version = asked.clone() }
+    }
+    let out = open_result(t)
+    out.push_str("\"protocolVersion\":\"$version\",\"capabilities\":")
+    out.push_str(c.capabilities_json)
+    out.push_str(",\"serverInfo\":")
+    out.push_str(c.info_json)
+    push_member(mut out, "instructions", c.config.instructions)
+    close_result(c, t, false, move out)
+}
+
+priv fn tool_failure(c: Core, t: Turn, message: str) -> Reply {
+    let out = open_result(t)
+    out.push_str("\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}],\"isError\":true")
+    close_result(c, t, false, move out)
+}
+
+priv fn Core.call_tool(c: Core, t: Turn, params: Option<std.json.DocNode>) -> Reply needs { Handler } {
+    let .Some(name) = member_str(params, "name") else {
+        return error_reply(200, t.id, INVALID_PARAMS, "Missing tool name")
+    }
+    let .Some(index) = c.tool_index.lookup(name) else {
+        return error_reply(200, t.id, INVALID_PARAMS, "Unknown tool: '$name'")
+    }
+    let wrap = c.catalog.tools[index].wrap
+    let none = std.json.Doc.parse("{}") catch { std.json.Bad => std.json.Doc.new() }
+    let args = match params {
+        .Some(p) => match p.get("arguments") {
+            .Some(a) => if a.is_null() { none.root() } else { a },
+            .None => none.root(),
+        },
+        .None => none.root(),
+    }
+    if !args.is_object() { return error_reply(200, t.id, INVALID_PARAMS, "arguments must be an object") }
+    let out = open_result(t)
+    let failure: Option<str> = try {
+        Handler.call_tool(index.to_u32(), args, wrap, mut out)?
+        Option<str>.None
+    } catch {
+        ToolError { message } => .Some(message),
+        InvalidArguments { message } => .Some("Invalid arguments for tool '$name': $message"),
+    }
+    if failure is .Some(message) { return tool_failure(c, t, message) }
+    out.push_str(",\"isError\":false")
+    if t.modern && wrap {
+        out.push_str(",\"resultType\":\"complete\",\"_meta\":{\"fastmcp\":{\"wrap_result\":true},\"io.modelcontextprotocol/serverInfo\":")
+        out.push_str(c.info_json)
+        out.push_str("}}}")
+        return Reply { status: 200, body: out }
+    }
+    if wrap { out.push_str(",\"_meta\":{\"fastmcp\":{\"wrap_result\":true}}") }
+    close_result(c, t, false, move out)
+}
+
+/// The variables that `uri` gives `pattern`, percent-decoded, or `.None` when it doesn't match.
+pub fn match_template(pattern: str, uri: str) -> Option<Vec<str>> {
+    let vars: Vec<str> = []
+    let parts = pattern.split("{")
+    if !uri.starts_with(parts[0]) { return .None }
+    let at = parts[0].len()
+    for i in 1..parts.len() {
+        let halves = parts[i].split("}")
+        if halves.len() != 2 { return .None }
+        let across_slashes = halves[0].ends_with("*")
+        let literal = halves[1].clone()
+        let end: u64 = if literal.is_empty() && i + 1 == parts.len() {
+            uri.len()
+        } else if i + 1 == parts.len() {
+            // The last literal has to end the URI.
+            if !uri.ends_with(literal) || uri.len() < at + literal.len() { return .None }
+            uri.len() - literal.len()
+        } else {
+            uri.find_from(literal, at) catch { NotFound => return .None }
+        }
+        let raw = uri[at..end]
+        if raw.is_empty() || (!across_slashes && raw.contains("/")) { return .None }
+        let value: str = ""
+        std.enc.push_percent_decode(mut value, raw) catch { std.Malformed => return .None }
+        vars.push(value)
+        at = end + literal.len()
+    }
+    if at == uri.len() { .Some(vars) } else { .None }
+}
+
+priv fn Core.read(c: Core, t: Turn, params: Option<std.json.DocNode>) -> Reply needs { Handler } {
+    let .Some(uri) = member_str(params, "uri") else {
+        return error_reply(200, t.id, INVALID_PARAMS, "Missing resource URI")
+    }
+    let out = open_result(t)
+    out.push_str("\"contents\":[{\"uri\":")
+    std.json.push_str(mut out, uri)
+    let failure: Option<str> = .None
+    let found = false
+    for i in 0..c.catalog.resources.len() {
+        let r = c.catalog.resources[i]
+        if r.uri == uri {
+            found = true
+            push_member(mut out, "mimeType", r.mime_type)
+            failure = try {
+                Handler.read_resource(i.to_u32(), mut out)?
+                Option<str>.None
+            } catch {
+                ToolError { message } | InvalidArguments { message } => .Some(message),
+            }
+            break
+        }
+    }
+    if !found {
+        for i in 0..c.catalog.templates.len() {
+            let r = c.catalog.templates[i]
+            if match_template(r.uri, uri) is .Some(vars) {
+                found = true
+                push_member(mut out, "mimeType", r.mime_type)
+                failure = try {
+                    Handler.read_template(i.to_u32(), vars, mut out)?
+                    Option<str>.None
+                } catch {
+                    ToolError { message } | InvalidArguments { message } => .Some(message),
+                }
+                break
+            }
+        }
+    }
+    if !found {
+        let code = if t.modern { INVALID_PARAMS } else { RESOURCE_NOT_FOUND }
+        let data = "{\"uri\":${std.json.encode<str>(uri)}}"
+        return error_reply(200, t.id, code, "Resource not found: '$uri'", data)
+    }
+    if failure is .Some(message) {
+        return error_reply(200, t.id, INTERNAL_ERROR, "Error reading resource '$uri': $message")
+    }
+    out.push_str("}]")
+    close_result(c, t, true, move out)
+}
+
+priv fn find_prompt(c: Core, name: str) -> Option<u64> {
+    for i in 0..c.catalog.prompts.len() { if c.catalog.prompts[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn Core.prompt(c: Core, t: Turn, params: Option<std.json.DocNode>) -> Reply needs { Handler } {
+    let name = member_str(params, "name") ?? ""
+    let .Some(index) = find_prompt(c, name) else {
+        return error_reply(200, t.id, INVALID_PARAMS, "Unknown prompt: '$name'")
+    }
+    let none = std.json.Doc.parse("{}") catch { std.json.Bad => std.json.Doc.new() }
+    let args = match params {
+        .Some(p) => match p.get("arguments") {
+            .Some(a) => if a.is_null() { none.root() } else { a },
+            .None => none.root(),
+        },
+        .None => none.root(),
+    }
+    if !args.is_object() { return error_reply(200, t.id, INVALID_PARAMS, "arguments must be an object") }
+    let out = open_result(t)
+    let failure: Option<(i64, str)> = try {
+        Handler.get_prompt(index.to_u32(), args, mut out)?
+        Option<(i64, str)>.None
+    } catch {
+        ToolError { message } => .Some((INTERNAL_ERROR, message)),
+        InvalidArguments { message } => .Some((INVALID_PARAMS, message)),
+    }
+    if failure is .Some(why) { return error_reply(200, t.id, why.0, why.1) }
+    push_member(mut out, "description", c.catalog.prompts[index].doc)
+    close_result(c, t, false, move out)
+}
+
+priv fn Core.complete(c: Core, t: Turn, params: Option<std.json.DocNode>) -> Reply {
+    let name: str = ""
+    let argument: str = ""
+    let typed: str = ""
+    if params is .Some(p) {
+        if p.get("ref") is .Some(r) && member_str(.Some(r), "type") == .Some("ref/prompt") {
+            name = member_str(.Some(r), "name") ?? ""
+        }
+        if p.get("argument") is .Some(a) {
+            argument = member_str(.Some(a), "name") ?? ""
+            typed = member_str(.Some(a), "value") ?? ""
+        }
+    }
+    let values: Vec<str> = []
+    if find_prompt(c, name) is .Some(i) {
+        for a in c.catalog.prompts[i].arguments {
+            if a.name == argument {
+                for choice in a.choices { if choice.starts_with(typed) { values.push(choice.clone()) } }
+            }
+        }
+    }
+    let out = open_result(t)
+    out.push_str("\"completion\":{\"values\":")
+    out.push_str(std.json.encode<Vec<str>>(values))
+    out.push_byte('}')
+    close_result(c, t, false, move out)
+}

@@ -1,0 +1,39 @@
+/// The README's server: two tools, a resource, a template and a prompt.
+namespace demo
+
+@derive(fastmcp.Server)
+pub service Demo {
+    /// Add two numbers
+    @fastmcp.tool
+    fn add(a: i64, b: i64) -> i64
+
+    /// Greet someone
+    @fastmcp.tool
+    fn greet(name: str) -> str
+
+    /// Server version
+    @fastmcp.resource(uri: "config://version")
+    fn version() -> str
+
+    /// A user profile
+    @fastmcp.resource(uri: "users://{user_id}/profile")
+    fn profile(user_id: str) -> str
+
+    /// Ask for a code review
+    @fastmcp.prompt
+    fn review(code: str) -> str
+}
+
+pub layer Demo.Live: Demo {
+    fn add(a: i64, b: i64) -> i64 { a.wrapping_add(b) }
+    fn greet(name: str) -> str { "Hello, $name!" }
+    fn version() -> str { "1.0.0" }
+    fn profile(user_id: str) -> str { "Profile of $user_id" }
+    fn review(code: str) -> str { "Please review this code:\n$code" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Demo.Live, Demo.Mcp } {
+        fastmcp.run(fastmcp.Config { name: "Demo", version: "1.0.0" })
+    }
+}
